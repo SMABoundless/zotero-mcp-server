@@ -1,6 +1,6 @@
-"""Start the server over stdio and check that it lists its tools.
+"""Start the server over stdio, list its tools and call one.
 
-Offline: no request is sent to the API. Runs on mcp 1.x and 2.x.
+Offline: the Zotero client is replaced by a stub. Runs on mcp 1.x and 2.x.
 """
 
 import json
@@ -15,10 +15,18 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED_TOOLS = ['add_article', 'add_item_to_collection', 'add_multiple_articles', 'create_collection', 'get_collection_items', 'get_collections', 'get_item_details', 'get_recent_items', 'search_library']
 COMMANDS = [['server.py']]
+# Runs the server with the Zotero client's search replaced by one canned item
+STUBBED = [
+    "-c",
+    "import asyncio, server\n"
+    "server.zot.items = lambda **kw: [{'key': 'ABCD1234', 'data': {'title': 'A stubbed title', "
+    "'itemType': 'journalArticle', 'date': '2024', 'creators': [{'lastName': 'Doe', 'firstName': 'J'}]}}]\n"
+    "asyncio.run(server.main())",
+]
 ENV = {'ZOTERO_API_KEY': 'test', 'ZOTERO_USER_ID': '1'}
 
 
-def list_tools(command):
+def request(command, method, params):
     env = dict(os.environ, **ENV)
     env["PYTHONPATH"] = str(ROOT / "src")
     proc = subprocess.Popen(
@@ -66,8 +74,8 @@ def list_tools(command):
         })
         reply(1)
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        return sorted(tool["name"] for tool in reply(2)["result"]["tools"])
+        send({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+        return reply(2)["result"]
     finally:
         proc.kill()
         proc.communicate()
@@ -77,7 +85,22 @@ class StartupTest(unittest.TestCase):
     def test_lists_its_tools(self):
         for command in COMMANDS:
             with self.subTest(command=command):
-                self.assertEqual(list_tools(command), EXPECTED_TOOLS)
+                tools = request(command, "tools/list", {})["tools"]
+                self.assertEqual(sorted(tool["name"] for tool in tools), EXPECTED_TOOLS)
+                for tool in tools:
+                    self.assertEqual(tool["inputSchema"]["type"], "object")
+
+    def test_calls_a_tool(self):
+        result = request(STUBBED, "tools/call", {"name": "search_library", "arguments": {"query": "anything"}})
+        text = result["content"][0]["text"]
+        self.assertIn("Found 1 item(s)", text)
+        self.assertIn("A stubbed title", text)
+        self.assertFalse(result.get("isError", False))
+
+    def test_reports_a_failed_call_as_text(self):
+        failing = [STUBBED[0], STUBBED[1].replace("lambda **kw: [", "lambda **kw: 1 / 0 or [")]
+        result = request(failing, "tools/call", {"name": "search_library", "arguments": {"query": "anything"}})
+        self.assertIn("Error: division by zero", result["content"][0]["text"])
 
 
 if __name__ == "__main__":
