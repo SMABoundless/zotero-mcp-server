@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "mcp[cli]>=1.0.0,<2",
+#   "mcp[cli]>=1.0.0,<3",
 #   "pyzotero",
 # ]
 # ///
@@ -25,8 +25,7 @@ ZOTERO_USER_ID    = os.environ.get("ZOTERO_USER_ID", "")
 ZOTERO_LIB_TYPE   = os.environ.get("ZOTERO_LIB_TYPE", "user")
 
 # ── Client ───────────────────────────────────────────────────────────────────
-zot    = zotero.Zotero(ZOTERO_USER_ID, ZOTERO_LIB_TYPE, ZOTERO_API_KEY)
-server = Server("zotero-rw")
+zot = zotero.Zotero(ZOTERO_USER_ID, ZOTERO_LIB_TYPE, ZOTERO_API_KEY)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -85,7 +84,6 @@ def _build_template(meta: dict) -> dict:
 
 
 # ── Tool definitions ──────────────────────────────────────────────────────────
-@server.list_tools()
 async def list_tools() -> list[types.Tool]:
     return [
         # ── READ ──────────────────────────────────────────────────────────────
@@ -247,7 +245,6 @@ async def list_tools() -> list[types.Tool]:
 
 
 # ── Tool execution ────────────────────────────────────────────────────────────
-@server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     def txt(s: str) -> list[types.TextContent]:
         return [types.TextContent(type="text", text=s)]
@@ -347,6 +344,23 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
 
     except Exception as exc:
         return txt(f"Error: {exc}")
+
+
+# ── Server ────────────────────────────────────────────────────────────────────
+if hasattr(Server, "list_tools"):
+    # mcp 1.x registers handlers with decorators
+    server = Server("zotero-rw")
+    server.list_tools()(list_tools)
+    server.call_tool()(call_tool)
+else:
+    # mcp 2.x takes handlers in the constructor; each receives (ctx, params)
+    async def _on_list_tools(ctx, params) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=await list_tools())
+
+    async def _on_call_tool(ctx, params) -> types.CallToolResult:
+        return types.CallToolResult(content=await call_tool(params.name, params.arguments or {}))
+
+    server = Server("zotero-rw", on_list_tools=_on_list_tools, on_call_tool=_on_call_tool)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
