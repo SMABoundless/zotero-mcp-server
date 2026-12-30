@@ -92,6 +92,10 @@ Or with uv:
 - "Create a new collection called 'Literature Review' and add these 5 papers to it"
 - "What are the most recent items I've added to Zotero?"
 
+## When something goes wrong
+
+Articles are added 50 at a time. If a batch fails partway through a long list, the reply says which articles are saved, which are not, and which may or may not have been (when Zotero's answer was lost). Send only the ones that were not saved: Zotero does not check for duplicates, so sending a saved article again adds a second copy. Articles that Zotero refuses are listed by number with its reason.
+
 ## Group libraries
 
 To connect to a Zotero group library instead of your personal one, set `ZOTERO_LIB_TYPE=group` and use the group ID as `ZOTERO_USER_ID`.
