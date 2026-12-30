@@ -214,12 +214,13 @@ class FailuresTest(unittest.TestCase):
                 self.assertNotIn("saved", text)
 
     def test_no_connection(self):
-        with socket.socket() as unused:  # bound but not listening, so it refuses
+        with socket.socket() as unused:  # a port that nothing listens on once this closes
             unused.bind(("127.0.0.1", 0))
-            server.zot.endpoint = f"http://127.0.0.1:{unused.getsockname()[1]}"
-            text = self.call("search_library", query="jazz")
-            self.assertEqual(text, "Could not connect to Zotero. Check the network connection.")
-            self.assertIn("Nothing was saved.", self.add(2))
+            port = unused.getsockname()[1]
+        server.zot.endpoint = f"http://127.0.0.1:{port}"
+        text = self.call("search_library", query="jazz")
+        self.assertEqual(text, "Could not connect to Zotero. Check the network connection.")
+        self.assertIn("Nothing was saved.", self.add(2))
 
 
 if __name__ == "__main__":
