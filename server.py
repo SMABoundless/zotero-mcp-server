@@ -83,6 +83,130 @@ def _build_template(meta: dict) -> dict:
     return t
 
 
+# ── Failures ──────────────────────────────────────────────────────────────────
+BATCH_SIZE = 50  # Zotero takes at most 50 new items per request
+
+
+def _is_a(exc: BaseException, *names: str) -> bool:
+    """True if the exception is of one of these classes, by name.
+
+    pyzotero's HTTP library is httpx in some releases and httpx2 in others,
+    with the same class names, so the names are compared and not the classes.
+    """
+    return any(c.__name__ in names for c in type(exc).__mro__)
+
+
+def _reason_given(response) -> str:
+    """Zotero's own short explanation, or "" if it sent none (or a web page)."""
+    text = response.text.strip()
+    if not text or len(text) > 300 or text.startswith("<"):
+        return ""
+    return text.rstrip(".")
+
+
+def _failure(exc: Exception) -> tuple[str, bool]:
+    """Explain a failed request, and say whether Zotero may have acted on it.
+
+    A request that Zotero refused, or that never reached it, saved nothing.
+    When the answer was lost or unreadable, there is no way to tell.
+    pyzotero's own message is not passed on: it includes the request's address,
+    which holds the user ID.
+    """
+    response = getattr(exc.__cause__, "response", None)  # set by pyzotero
+    if response is not None:
+        status = response.status_code
+        if status >= 500:
+            return f"Zotero had a problem of its own (HTTP {status}). Try again shortly.", True
+        given = _reason_given(response)
+        reason = f"Zotero refused the request (HTTP {status}{': ' + given if given else ''})."
+        if status in (401, 403):
+            reason += " Check ZOTERO_API_KEY and ZOTERO_USER_ID, and that the key has access to this library."
+        elif status == 404:
+            reason = "Zotero has nothing with that key in this library (HTTP 404)."
+        return reason, False
+
+    last = getattr(zot, "request", None)
+    rate_limited = getattr(last, "status_code", None) == 429
+    if _is_a(exc, "TooManyRetriesError", "TooManyRequestsError") or (
+        # pyzotero reads a rate-limit answer to a new item as if it were JSON
+        rate_limited and _is_a(exc, "JSONDecodeError")
+    ):
+        return "Zotero is limiting how fast requests can be made. Try again in a few minutes.", False
+    if _is_a(exc, "JSONDecodeError"):
+        return "Zotero sent an answer that could not be read. Try again shortly.", True
+    if _is_a(exc, "ConnectError", "ConnectTimeout", "PoolTimeout"):
+        return "Could not connect to Zotero. Check the network connection.", False
+    if _is_a(exc, "TimeoutException"):
+        return "Zotero did not answer in time. Try again shortly.", True
+    if _is_a(exc, "TransportError"):
+        return "The connection to Zotero was lost before it answered.", True
+    # Anything else from pyzotero was raised before it sent a request
+    return f"Error: {exc or type(exc).__name__}", not _is_a(exc, "PyZoteroError")
+
+
+def _refused(resp: dict) -> dict[int, str]:
+    """The entries Zotero refused in a write it accepted: position → reason."""
+    return {
+        int(i): (f or {}).get("message") or "no reason given"
+        for i, f in ((resp or {}).get("failed") or {}).items()
+    }
+
+
+def _span(first: int, last: int) -> str:
+    return f"Article {first}" if first == last else f"Articles {first} to {last}"
+
+
+def _add_batches(articles: list[dict], templates: list[dict], col_key: str | None) -> str:
+    """Create the items 50 at a time and report exactly what became of them.
+
+    A retry of articles that were already saved would duplicate them, so when a
+    batch fails, the report says which articles are saved and which are not.
+    """
+    total = len(templates)
+    n_added = 0
+    refused: dict[int, str] = {}
+    stopped = None  # (reason, may have been saved, first and last article of the batch)
+    for start in range(0, total, BATCH_SIZE):
+        batch = templates[start : start + BATCH_SIZE]
+        try:
+            resp = zot.create_items(batch)
+        except Exception as exc:
+            stopped = (*_failure(exc), start + 1, start + len(batch))
+            break
+        n_added += len((resp or {}).get("successful") or {})
+        refused.update({start + i: why for i, why in _refused(resp).items()})
+
+    if stopped:
+        reason, may_be_saved, first, last = stopped
+        lines = [f"Added {n_added} of {total} article(s) to Zotero, then stopped. {reason}"]
+        if first > 1:
+            but = ", except those refused below" if refused else ""
+            lines.append(f"{_span(1, first - 1)}: saved{but}. Do not send these again, or they will be duplicated.")
+        if may_be_saved:
+            lines.append(
+                f"{_span(first, last)}: may or may not have been saved. "
+                "Check with get_recent_items before sending these again."
+            )
+            if last < total:
+                lines.append(f"{_span(last + 1, total)}: not saved.")
+        else:
+            lines.append(f"{_span(first, total)}: not saved.")
+    else:
+        preview = "; ".join(a.get("title", "?") for a in articles[:4])
+        if total > 4:
+            preview += f" … and {total - 4} more"
+        mark = "" if refused else "✓ "
+        lines = [f"{mark}Added {n_added} of {total} article(s) to Zotero.", preview]
+    if refused:
+        lines.append(f"Zotero refused {len(refused)}:")
+        lines.extend(
+            f"  {i + 1}. {articles[i].get('title', '?')}: {why}" for i, why in sorted(refused.items())
+        )
+    if col_key and n_added:
+        lines.append(f"Saved to collection: {col_key}")
+    return "\n  ".join(lines)
+
+
 # ── Tool definitions ──────────────────────────────────────────────────────────
 async def list_tools() -> list[types.Tool]:
     return [
@@ -249,6 +373,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     def txt(s: str) -> list[types.TextContent]:
         return [types.TextContent(type="text", text=s)]
 
+    creating = None  # what a create request was for, once it has been sent
     try:
         # ── READ ──────────────────────────────────────────────────────────────
         if name == "search_library":
@@ -289,11 +414,12 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
             template = _build_template(arguments)
             if col_key:
                 template["collections"] = [col_key]
+            creating = "article"
             resp = zot.create_items([template])
             if resp and resp.get("successful"):
                 key = list(resp["successful"].values())[0].get("key", "?")
                 return txt(f"✓ Added to Zotero: \"{arguments.get('title','')}\"\n  Item key: {key}")
-            return txt(f"Failed to add item.\nResponse: {json.dumps(resp)}")
+            return txt(f"Zotero did not add this article: {_refused(resp).get(0, 'no reason given')}")
 
         elif name == "add_multiple_articles":
             articles  = arguments["articles"]
@@ -305,30 +431,18 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
                     t["collections"] = [col_key]
                 templates.append(t)
 
-            added = []
-            for i in range(0, len(templates), 50):          # API limit: 50/batch
-                resp = zot.create_items(templates[i : i + 50])
-                if resp and resp.get("successful"):
-                    added.extend(resp["successful"].values())
-
-            n_added = len(added)
-            preview = "; ".join(a.get("title", "?") for a in articles[:4])
-            if len(articles) > 4:
-                preview += f" … and {len(articles) - 4} more"
-            msg = f"✓ Added {n_added} of {len(articles)} article(s) to Zotero.\n  {preview}"
-            if col_key:
-                msg += f"\n  Saved to collection: {col_key}"
-            return txt(msg)
+            return txt(_add_batches(articles, templates, col_key))
 
         elif name == "create_collection":
             data = {"name": arguments["name"]}
             if arguments.get("parent_key"):
                 data["parentCollection"] = arguments["parent_key"]
+            creating = "collection"
             resp = zot.create_collections([data])
             if resp and resp.get("successful"):
                 key = list(resp["successful"].values())[0].get("key", "?")
                 return txt(f"✓ Collection \"{arguments['name']}\" created.\n  Collection key: {key}")
-            return txt(f"Failed to create collection.\nResponse: {json.dumps(resp)}")
+            return txt(f"Zotero did not create this collection: {_refused(resp).get(0, 'no reason given')}")
 
         elif name == "add_item_to_collection":
             item = zot.item(arguments["item_key"])
@@ -343,7 +457,17 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         return txt(f"Unknown tool: {name}")
 
     except Exception as exc:
-        return txt(f"Error: {exc}")
+        reason, may_be_saved = _failure(exc)
+        if creating and may_be_saved:
+            check = "get_recent_items" if creating == "article" else "get_collections"
+            reason += (
+                f" The {creating} may or may not have been saved: "
+                f"check with {check} before trying again."
+            )
+        elif creating or name in ("add_article", "add_multiple_articles"):
+            # Before the create request, only a blank form has been fetched
+            reason += " Nothing was saved."
+        return txt(reason)
 
 
 # ── Server ────────────────────────────────────────────────────────────────────
